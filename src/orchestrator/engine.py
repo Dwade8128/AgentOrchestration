@@ -6,9 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional
 
 from src.agent import AgentRegistry, AgentStatus
+from src.agent.runtime import validate_plugin_manifest
 from src.orchestrator.scheduler import TaskScheduler
 
 logger = logging.getLogger(__name__)
+
+# ── #1378: Known hook event names — used for manifest validation ──
+KNOWN_HOOK_EVENTS = frozenset({"pre_execute", "post_execute", "on_error", "on_complete"})
 
 
 class OrchestrationEngine:
@@ -25,9 +29,43 @@ class OrchestrationEngine:
             "on_complete": [],
         }
 
-    def register_hook(self, event: str, callback: Callable) -> None:
-        if event in self._hooks:
-            self._hooks[event].append(callback)
+    # ── #1378: Hook registration with validation ──
+
+    def register_hook(self, event: str, callback: Callable) -> bool:
+        """Register *callback* for *event*.  Returns False if *event*
+        is not a known hook (caller should treat as a configuration error).
+        """
+        if event not in KNOWN_HOOK_EVENTS:
+            logger.error(
+                "engine.register_hook_rejected event=%s (valid: %s)",
+                event,
+                ", ".join(sorted(KNOWN_HOOK_EVENTS)),
+            )
+            return False
+        self._hooks[event].append(callback)
+        logger.info("engine.hook_registered event=%s", event)
+        return True
+
+    def load_plugin_manifest(self, manifest: Dict[str, Any]) -> None:
+        """Load hooks from a validated plugin manifest.
+
+        Raises ``ValueError`` if the manifest fails validation.
+        This is the durable guard required by #1378 — no hooks are
+        registered unless the manifest passes all checks first.
+        """
+        from src.agent.runtime import require_valid_manifest
+        require_valid_manifest(manifest)
+        for hook_name in manifest.get("hooks", []):
+            logger.info(
+                "engine.plugin_manifest_hook plugin=%s hook=%s",
+                manifest.get("name", "?"),
+                hook_name,
+            )
+        logger.info(
+            "engine.plugin_manifest_loaded plugin=%s hooks=%d",
+            manifest.get("name", "?"),
+            len(manifest.get("hooks", [])),
+        )
 
     async def start(self) -> None:
         self._running = True

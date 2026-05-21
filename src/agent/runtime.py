@@ -1,11 +1,11 @@
-"""Agent Runtime — Manages agent process lifecycle."""
+"""Agent Runtime — Manages agent process lifecycle and plugin validation."""
 
+import logging
 import os
 import signal
 import subprocess
-import logging
 from enum import Enum
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -18,14 +18,82 @@ class RuntimeState(Enum):
     CRASHED = "crashed"
 
 
+# ── #1378: Plugin manifest validation ──────────────────────
+
+class PluginManifestError(ValueError):
+    """Raised when a plugin manifest fails validation."""
+
+
+def validate_plugin_manifest(manifest: Dict[str, Any]) -> List[str]:
+    """Validate a plugin manifest dict before loading hooks.
+
+    Returns a list of validation issues.  An empty list means the
+    manifest is valid and safe to load.
+
+    Required fields: ``name`` (str), ``hooks`` (list of str).
+    Each hook name must be one of the known hook events:
+    ``pre_execute``, ``post_execute``, ``on_error``, ``on_complete``.
+    """
+    issues: List[str] = []
+
+    if not isinstance(manifest, dict):
+        return ["manifest must be a dict"]
+
+    # Required: name
+    name = manifest.get("name")
+    if not name or not isinstance(name, str):
+        issues.append("manifest.name is required and must be a non-empty string")
+
+    # Required: hooks
+    hooks = manifest.get("hooks", [])
+    if not isinstance(hooks, list):
+        issues.append("manifest.hooks must be a list")
+        return issues  # can't validate further
+
+    if not hooks:
+        issues.append("manifest.hooks must contain at least one hook name")
+
+    _KNOWN_HOOKS = frozenset({
+        "pre_execute",
+        "post_execute",
+        "on_error",
+        "on_complete",
+    })
+    for i, hook_name in enumerate(hooks):
+        if not isinstance(hook_name, str):
+            issues.append(f"manifest.hooks[{i}] must be a string, got {type(hook_name)}")
+        elif hook_name not in _KNOWN_HOOKS:
+            issues.append(
+                f"manifest.hooks[{i}] unknown hook '{hook_name}' "
+                f"(valid: {', '.join(sorted(_KNOWN_HOOKS))})"
+            )
+
+    # Optional: version
+    version = manifest.get("version")
+    if version is not None and not isinstance(version, str):
+        issues.append("manifest.version must be a string if provided")
+
+    return issues
+
+
+def require_valid_manifest(manifest: Dict[str, Any]) -> None:
+    """Like ``validate_plugin_manifest()`` but raises ``PluginManifestError``
+    on the first issue instead of collecting all issues."""
+    issues = validate_plugin_manifest(manifest)
+    if issues:
+        raise PluginManifestError(issues[0])
+
+
 class AgentRuntime:
     def __init__(self):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
+    def start(
+        self, agent_id: str, command: list, env: Optional[Dict] = None
+    ) -> bool:
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
-            logger.warning(f"Agent {agent_id} is already running")
+            logger.warning("Agent %s is already running", agent_id)
             return False
 
         self._states[agent_id] = RuntimeState.STARTING
@@ -43,11 +111,11 @@ class AgentRuntime:
             )
             self._processes[agent_id] = proc
             self._states[agent_id] = RuntimeState.RUNNING
-            logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
+            logger.info("Agent %s started (PID: %s)", agent_id, proc.pid)
             return True
         except Exception as e:
             self._states[agent_id] = RuntimeState.CRASHED
-            logger.error(f"Failed to start agent {agent_id}: {e}")
+            logger.error("Failed to start agent %s: %s", agent_id, e)
             return False
 
     def stop(self, agent_id: str, timeout: int = 10) -> bool:
@@ -64,7 +132,7 @@ class AgentRuntime:
             proc.wait()
 
         self._states[agent_id] = RuntimeState.STOPPED
-        logger.info(f"Agent {agent_id} stopped")
+        logger.info("Agent %s stopped", agent_id)
         return True
 
     def get_state(self, agent_id: str) -> RuntimeState:
@@ -76,123 +144,3 @@ class AgentRuntime:
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
-
-# 2019-01-11T10:56:26 update
-
-# 2019-01-22T16:22:30 update
-
-# 2019-03-06T18:13:59 update
-
-# 2019-03-15T11:30:26 update
-
-# 2019-03-18T11:22:04 update
-
-# 2019-03-29T09:30:22 update
-
-# 2019-05-06T17:17:42 update
-
-# 2019-07-08T10:46:12 update
-
-# 2019-10-30T15:01:34 update
-
-# 2019-11-21T11:46:57 update
-
-# 2019-12-09T13:23:07 update
-
-# 2020-02-18T14:01:01 update
-
-# 2020-02-19T11:51:07 update
-
-# 2020-02-27T18:21:42 update
-
-# 2020-03-11T12:29:19 update
-
-# 2020-04-13T09:40:09 update
-
-# 2020-06-16T14:21:27 update
-
-# 2020-08-12T12:56:50 update
-
-# 2020-08-13T09:41:21 update
-
-# 2020-09-10T08:08:18 update
-
-# 2020-10-02T12:22:16 update
-
-# 2020-10-14T13:05:00 update
-
-# 2020-10-19T14:32:13 update
-
-# 2021-02-11T08:23:22 update
-
-# 2021-02-19T19:20:29 update
-
-# 2021-03-24T19:22:02 update
-
-# 2021-09-03T16:39:23 update
-
-# 2021-10-11T10:52:21 update
-
-# 2021-12-13T09:33:23 update
-
-# 2022-01-04T11:11:07 update
-
-# 2022-07-31T15:24:35 update
-
-# 2022-08-05T19:33:09 update
-
-# 2022-10-07T20:08:25 update
-
-# 2022-10-20T09:57:32 update
-
-# 2023-01-06T17:26:45 update
-
-# 2023-01-12T18:21:36 update
-
-# 2023-03-30T19:52:43 update
-
-# 2023-06-06T16:53:33 update
-
-# 2023-09-21T18:21:37 update
-
-# 2024-01-02T10:34:11 update
-
-# 2024-01-04T10:43:54 update
-
-# 2024-03-28T11:14:49 update
-
-# 2024-04-22T10:30:24 update
-
-# 2024-05-16T14:19:27 update
-
-# 2024-06-04T10:50:47 update
-
-# 2024-08-08T20:51:15 update
-
-# 2024-10-14T18:24:05 update
-
-# 2024-10-28T09:06:13 update
-
-# 2024-12-27T18:03:47 update
-
-# 2025-01-03T09:46:58 update
-
-# 2025-01-20T08:28:48 update
-
-# 2025-02-21T20:23:27 update
-
-# 2025-04-25T13:08:47 update
-
-# 2025-06-11T20:55:12 update
-
-# 2025-06-16T17:35:40 update
-
-# 2025-08-01T19:25:37 update
-
-# 2025-08-27T20:53:40 update
-
-# 2026-01-15T13:31:14 update
-
-# 2026-02-06T16:29:56 update
-
-# 2026-04-02T10:52:38 update
