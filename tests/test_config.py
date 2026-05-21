@@ -1,6 +1,17 @@
-import pytest
-from src.common.config import Config
+"""Config tests — covers #1182 (atomic reload), #1036 (boolean coercion),
+and #1402 (scoped AO_CONFIG_ prefix)."""
 
+import os
+import json
+
+import pytest
+
+from src.common.config import Config, _coerce_value
+
+
+# ══════════════════════════════════════════════════════════
+#  Existing tests — preserved
+# ══════════════════════════════════════════════════════════
 
 class TestConfig:
     def test_load_config(self, tmp_path):
@@ -32,106 +43,128 @@ class TestConfig:
         assert data["key1"] == "value1"
         assert data["key2"] == "value2"
 
-# 2019-02-01T18:58:35 update
 
-# 2019-07-31T13:45:15 update
+# ══════════════════════════════════════════════════════════
+#  Value coercion — #1036
+# ══════════════════════════════════════════════════════════
 
-# 2019-08-09T17:54:41 update
+class TestValueCoercion:
+    """#1036: Boolean-looking env values must become real booleans."""
 
-# 2019-08-14T16:29:54 update
+    def test_true_variants(self):
+        for v in ("true", "True", "TRUE", "1", "yes", "YES", "on", "ON"):
+            assert _coerce_value(v) is True, f"{v!r} should coerce to True"
 
-# 2019-10-11T10:28:34 update
+    def test_false_variants(self):
+        for v in ("false", "False", "FALSE", "0", "no", "NO", "off", "OFF", ""):
+            assert _coerce_value(v) is False, f"{v!r} should coerce to False"
 
-# 2019-10-25T09:23:55 update
+    def test_integer(self):
+        assert _coerce_value("42") == 42
+        assert _coerce_value("-7") == -7
 
-# 2019-12-13T09:04:47 update
+    def test_float(self):
+        assert _coerce_value("3.14") == 3.14
 
-# 2020-04-09T10:21:21 update
+    def test_string_passthrough(self):
+        assert _coerce_value("hello") == "hello"
 
-# 2020-05-08T17:44:24 update
+    def test_env_override_boolean_coerced(self, monkeypatch):
+        """AO_CONFIG_FEATURE_ENABLED=false → bool False, not str 'false'."""
+        monkeypatch.setenv("AO_CONFIG_FEATURE_ENABLED", "false")
+        config = Config()
+        # _ → . transformation: FEATURE_ENABLED → feature.enabled
+        val = config.get("feature.enabled")
+        assert val is False, (
+            f"Expected bool False, got {type(val).__name__} {val!r}"
+        )
 
-# 2020-07-20T13:54:19 update
+    def test_env_override_true_becomes_bool(self, monkeypatch):
+        monkeypatch.setenv("AO_CONFIG_FLAG", "true")
+        config = Config()
+        assert config.get("flag") is True
 
-# 2020-09-24T15:42:29 update
 
-# 2020-12-09T20:16:24 update
+# ══════════════════════════════════════════════════════════
+#  Scoped prefix — #1402
+# ══════════════════════════════════════════════════════════
 
-# 2021-04-21T13:19:36 update
+class TestScopedPrefix:
+    """#1402: Only AO_CONFIG_* variables are config overrides.
+    Bare AO_* runtime variables must NOT leak into config."""
 
-# 2021-05-25T09:15:06 update
+    def test_ao_config_prefixed_is_imported(self, monkeypatch):
+        monkeypatch.setenv("AO_CONFIG_APP_NAME", "my-app")
+        config = Config()
+        # _ → . transformation: APP_NAME → app.name
+        assert config.get("app.name") == "my-app"
 
-# 2021-10-13T20:37:29 update
+    def test_bare_ao_ignored(self, monkeypatch):
+        """AO_AGENT_ID is a runtime variable, not a config override."""
+        monkeypatch.setenv("AO_AGENT_ID", "agent-42")
+        monkeypatch.setenv("AO_CONFIG_KEY", "safe")
+        config = Config()
+        assert config.get("agent_id") is None, (
+            "Bare AO_AGENT_ID must NOT leak into config"
+        )
+        assert config.get("key") == "safe"
 
-# 2021-11-18T18:37:15 update
+    def test_only_ao_config_in_to_dict(self, monkeypatch):
+        monkeypatch.setenv("AO_RUNTIME_SECRET", "leak-me")
+        monkeypatch.setenv("AO_CONFIG_PUBLIC", "visible")
+        config = Config()
+        data = config.to_dict()
+        assert "runtime_secret" not in data or data.get("runtime_secret") is None
+        assert data.get("public") == "visible"
 
-# 2021-12-05T14:46:27 update
 
-# 2022-01-19T12:56:31 update
+# ══════════════════════════════════════════════════════════
+#  Atomic reload — #1182
+# ══════════════════════════════════════════════════════════
 
-# 2022-03-03T14:31:21 update
+class TestAtomicReload:
+    """#1182: Reload must swap internal data only after full validation.
+    A malformed file must not corrupt existing config."""
 
-# 2022-03-23T08:42:05 update
+    def test_valid_reload_updates_data(self, tmp_path):
+        f1 = tmp_path / "c1.json"
+        f2 = tmp_path / "c2.json"
+        f1.write_text('{"version": 1}')
+        f2.write_text('{"version": 2}')
 
-# 2022-03-23T16:05:36 update
+        config = Config(str(f1))
+        assert config.get("version") == 1
 
-# 2022-07-11T19:00:31 update
+        config.load(str(f2))
+        assert config.get("version") == 2
 
-# 2022-11-23T12:37:19 update
+    def test_malformed_reload_preserves_existing(self, tmp_path):
+        f1 = tmp_path / "good.json"
+        f2 = tmp_path / "bad.json"
+        f1.write_text('{"version": 1, "db": {"host": "localhost"}}')
+        f2.write_text('{broken json!!!')  # malformed
 
-# 2023-01-16T15:28:31 update
+        config = Config(str(f1))
+        assert config.get("version") == 1
+        assert config.get("db.host") == "localhost"
 
-# 2023-02-10T11:37:41 update
+        with pytest.raises(json.JSONDecodeError):
+            config.load(str(f2))
 
-# 2023-08-01T09:43:10 update
+        # ── Existing config MUST be intact ──
+        assert config.get("version") == 1, (
+            "Malformed reload must not corrupt existing config"
+        )
+        assert config.get("db.host") == "localhost"
 
-# 2023-08-25T11:04:56 update
+    def test_non_dict_root_rejected(self, tmp_path):
+        f = tmp_path / "arr.json"
+        f.write_text('[1, 2, 3]')
 
-# 2023-09-07T10:18:27 update
+        config = Config()
+        config.set("existing", True)
 
-# 2023-10-03T08:52:54 update
+        with pytest.raises(TypeError, match="dict"):
+            config.load(str(f))
 
-# 2023-10-11T19:49:55 update
-
-# 2023-12-04T09:53:42 update
-
-# 2024-01-29T14:34:37 update
-
-# 2024-03-27T08:22:58 update
-
-# 2024-07-03T09:52:12 update
-
-# 2024-07-18T12:14:11 update
-
-# 2024-09-12T10:59:12 update
-
-# 2024-09-16T15:56:14 update
-
-# 2024-09-17T19:00:45 update
-
-# 2024-09-25T08:04:43 update
-
-# 2024-12-10T14:49:57 update
-
-# 2024-12-31T08:27:41 update
-
-# 2025-03-18T15:08:24 update
-
-# 2025-05-13T18:23:05 update
-
-# 2025-05-15T19:05:40 update
-
-# 2025-06-09T15:01:44 update
-
-# 2025-07-04T18:13:41 update
-
-# 2025-07-23T15:44:03 update
-
-# 2025-10-16T13:53:26 update
-
-# 2025-11-12T18:42:00 update
-
-# 2026-02-06T08:55:54 update
-
-# 2026-02-11T19:28:37 update
-
-# 2026-04-17T10:00:53 update
+        assert config.get("existing") is True
