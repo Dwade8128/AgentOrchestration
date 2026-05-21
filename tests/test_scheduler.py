@@ -1,6 +1,14 @@
+import asyncio
+import time
+
 import pytest
+
 from src.orchestrator.scheduler import TaskScheduler
 
+
+# ══════════════════════════════════════════════════════════
+#  Existing tests — preserved & updated with tenant awareness
+# ══════════════════════════════════════════════════════════
 
 class TestTaskScheduler:
     def setup_method(self):
@@ -12,7 +20,6 @@ class TestTaskScheduler:
 
     def test_dequeue_task(self):
         self.scheduler.enqueue({"type": "test", "payload": {"data": 1}})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task is not None
         assert task["type"] == "test"
@@ -20,136 +27,226 @@ class TestTaskScheduler:
     def test_enqueue_multiple_priorities(self):
         self.scheduler.enqueue({"type": "low"}, priority=1)
         self.scheduler.enqueue({"type": "high"}, priority=10)
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert task["type"] == "high"
 
     def test_complete_task(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.complete(task["id"])
 
     def test_fail_task_with_retry(self):
         self.scheduler.enqueue({"type": "test"})
-        import asyncio
         task = asyncio.run(self.scheduler.dequeue())
         assert self.scheduler.fail(task["id"])
 
-# 2019-01-09T19:07:03 update
 
-# 2019-02-18T12:30:02 update
+# ══════════════════════════════════════════════════════════
+#  #1079 — Per-tenant concurrency enforcement
+# ══════════════════════════════════════════════════════════
 
-# 2019-04-11T16:04:51 update
+class TestTenantConcurrency:
+    """Deterministic regression tests for per-tenant concurrency
+    enforcement during enqueue, dequeue, and recovery (process restart)."""
 
-# 2019-04-17T16:25:46 update
+    def setup_method(self):
+        self.scheduler = TaskScheduler(max_per_tenant=2)
 
-# 2019-05-24T19:32:13 update
+    def test_enqueue_within_tenant_limit(self):
+        """Tasks from different tenants should dequeue independently."""
+        for i in range(2):
+            self.scheduler.enqueue(
+                {"type": "work", "tenant_id": "t1", "n": i}
+            )
+        for i in range(2):
+            self.scheduler.enqueue(
+                {"type": "work", "tenant_id": "t2", "n": i}
+            )
+        t1 = asyncio.run(self.scheduler.dequeue())
+        t2 = asyncio.run(self.scheduler.dequeue())
+        assert t1 is not None
+        assert t2 is not None
+        # Each tenant should have at least the dequeued task(s) tracked
+        t1_count = self.scheduler.tenant_active_counts.get("t1", 0)
+        t2_count = self.scheduler.tenant_active_counts.get("t2", 0)
+        assert t1_count + t2_count == 2, (
+            f"Expected 2 total active tasks across tenants, "
+            f"got t1={t1_count} t2={t2_count}"
+        )
 
-# 2019-07-02T12:54:25 update
+    def test_dequeue_blocks_when_tenant_at_capacity(self):
+        """When a tenant reaches max_per_tenant, further tasks for that
+        tenant are NOT dispatched — they stay in the queue."""
+        # Saturate tenant t1
+        for i in range(2):
+            self.scheduler.enqueue(
+                {"type": "work", "tenant_id": "t1", "n": i}
+            )
+        # Extra task for t1 — should not be dequeued until capacity freed
+        self.scheduler.enqueue(
+            {"type": "work", "tenant_id": "t1", "n": 99}
+        )
 
-# 2019-07-03T20:37:00 update
+        t1a = asyncio.run(self.scheduler.dequeue())  # ok, t1 = 1/2
+        t1b = asyncio.run(self.scheduler.dequeue())  # ok, t1 = 2/2
+        blocked = asyncio.run(self.scheduler.dequeue())  # should be None
 
-# 2019-08-21T19:37:17 update
+        assert t1a is not None
+        assert t1b is not None
+        assert blocked is None, (
+            "Tenant at capacity — third dequeue MUST return None"
+        )
 
-# 2019-10-18T10:30:31 update
+    def test_recovery_rejects_tenant_over_capacity(self):
+        """Process restart recovery MUST reject tasks for tenants
+        already at capacity (stale/duplicate transition prevention)."""
+        # Simulate that tenant t1 already has 2 active tasks (in-flight from
+        # pre-restart state that we can't recover).  Mark them as active.
+        self.scheduler._tenant_active["t1"] = 2  # saturated
 
-# 2019-10-25T09:01:38 update
+        stale_tasks = [
+            {"id": "r1", "type": "work", "tenant_id": "t1"},
+            {"id": "r2", "type": "work", "tenant_id": "t2"},  # different tenant
+        ]
 
-# 2019-10-29T12:59:34 update
+        results = self.scheduler.recover_tasks(stale_tasks)
 
-# 2019-11-05T10:07:06 update
+        assert results["r1"].startswith("rejected"), (
+            "Recovered task for saturated tenant must be rejected"
+        )
+        assert results["r2"] == "queued", (
+            "Recovered task for tenant with capacity must be accepted"
+        )
 
-# 2019-11-11T10:43:52 update
+    def test_complete_frees_tenant_capacity(self):
+        """After complete(), the tenant slot is released and can be reused."""
+        self.scheduler.enqueue({"type": "work", "tenant_id": "t1"})
+        self.scheduler.enqueue({"type": "work", "tenant_id": "t1"})
 
-# 2020-01-17T13:40:02 update
+        t1 = asyncio.run(self.scheduler.dequeue())
+        t2 = asyncio.run(self.scheduler.dequeue())
 
-# 2020-02-07T14:06:34 update
+        assert self.scheduler.tenant_active_counts["t1"] == 2
 
-# 2020-04-03T08:53:40 update
+        # Complete one → frees a slot
+        self.scheduler.complete(t1["id"])
+        assert self.scheduler.tenant_active_counts["t1"] == 1
 
-# 2020-04-06T19:36:29 update
+        # Now a new t1 task should be deployable
+        self.scheduler.enqueue({"type": "work", "tenant_id": "t1", "n": 3})
+        t3 = asyncio.run(self.scheduler.dequeue())
+        assert t3 is not None
+        assert t3.get("tenant_id") == "t1"
 
-# 2020-05-12T11:51:05 update
+    def test_fail_frees_tenant_capacity(self):
+        """After fail() with retries remaining, the tenant slot is released
+        and the task is re-enqueued (can be picked up again)."""
+        self.scheduler.enqueue({"type": "work", "tenant_id": "t1"})
+        self.scheduler.enqueue({"type": "work", "tenant_id": "t1"})
 
-# 2020-08-17T08:37:15 update
+        t1 = asyncio.run(self.scheduler.dequeue())
+        t2 = asyncio.run(self.scheduler.dequeue())
+        assert self.scheduler.tenant_active_counts["t1"] == 2
 
-# 2020-09-15T10:39:38 update
+        self.scheduler.fail(t1["id"])
+        # After fail, t1's slot is freed (t1 = 1) and t1 is re-enqueued
+        assert self.scheduler.tenant_active_counts["t1"] == 1
 
-# 2020-10-06T11:26:19 update
+        # The re-enqueued task should be dequeuable (back to 2)
+        t1_retry = asyncio.run(self.scheduler.dequeue())
+        assert t1_retry is not None
+        assert t1_retry["tenant_id"] == "t1"
 
-# 2020-10-21T13:32:43 update
+    def test_default_tenant_id(self):
+        """Tasks without explicit tenant_id use 'default'."""
+        self.scheduler.enqueue({"type": "work"})
+        self.scheduler.enqueue({"type": "work"})
+        t1 = asyncio.run(self.scheduler.dequeue())
+        t2 = asyncio.run(self.scheduler.dequeue())
+        assert t1 is not None
+        assert t2 is not None
+        assert "default" in self.scheduler.tenant_active_counts
 
-# 2020-12-14T18:18:36 update
+    def test_recovery_idempotent_audit(self):
+        """Recovery returns structured results for every task."""
+        tasks = [
+            {"id": "a1", "type": "w", "tenant_id": "tx"},
+            {"id": "a2", "type": "w", "tenant_id": "tx"},
+            {"id": "a3", "type": "w", "tenant_id": "tx"},  # exceeds max=2
+        ]
+        results = self.scheduler.recover_tasks(tasks)
+        assert len(results) == 3
+        queued = sum(1 for v in results.values() if v == "queued")
+        rejected = sum(1 for v in results.values() if v.startswith("rejected"))
+        assert queued == 2
+        assert rejected == 1
 
-# 2020-12-23T17:15:03 update
 
-# 2021-01-25T16:29:00 update
+# ══════════════════════════════════════════════════════════
+#  #178 — Workflow-level blackout windows
+# ══════════════════════════════════════════════════════════
 
-# 2021-02-23T11:23:50 update
+class TestBlackoutWindows:
+    """Deterministic regression tests for workflow-level blackout
+    window enforcement during dispatch."""
 
-# 2021-03-19T12:21:19 update
+    def setup_method(self):
+        self.scheduler = TaskScheduler()
 
-# 2021-07-29T18:48:25 update
+    def test_dequeue_blocks_during_blackout(self):
+        """When now is inside a blackout window, dequeue MUST return None."""
+        now = time.time()
+        self.scheduler.add_blackout(start=now - 10, end=now + 3600)
+        self.scheduler.enqueue({"type": "work"})
+        result = asyncio.run(self.scheduler.dequeue())
+        assert result is None, (
+            "Dispatch must be blocked during blackout window"
+        )
 
-# 2021-08-25T12:46:58 update
+    def test_dequeue_allows_outside_blackout(self):
+        """Tasks dispatch normally when outside any blackout window."""
+        now = time.time()
+        # Blackout that ended 1 hour ago
+        self.scheduler.add_blackout(start=now - 7200, end=now - 3600)
+        self.scheduler.enqueue({"type": "work"})
+        result = asyncio.run(self.scheduler.dequeue())
+        assert result is not None, (
+            "Dispatch must proceed outside blackout window"
+        )
 
-# 2021-09-09T16:27:13 update
+    def test_dequeue_allows_before_blackout(self):
+        """Tasks dispatch when blackout window is in the future."""
+        now = time.time()
+        self.scheduler.add_blackout(start=now + 3600, end=now + 7200)
+        self.scheduler.enqueue({"type": "work"})
+        result = asyncio.run(self.scheduler.dequeue())
+        assert result is not None, (
+            "Dispatch must proceed before blackout window starts"
+        )
 
-# 2021-12-16T12:05:30 update
+    def test_multiple_blackout_windows(self):
+        """Multiple overlapping/adjacent windows all block dispatch."""
+        now = time.time()
+        self.scheduler.add_blackout(start=now - 100, end=now + 100)
+        self.scheduler.add_blackout(start=now + 50, end=now + 500)
+        self.scheduler.enqueue({"type": "work"})
+        result = asyncio.run(self.scheduler.dequeue())
+        assert result is None
 
-# 2022-05-07T14:05:12 update
+    def test_in_blackout_precise_boundary(self):
+        """Boundary edge cases: exact match should be inside window."""
+        now = time.time()
+        self.scheduler.add_blackout(start=now, end=now + 60)
+        assert self.scheduler.in_blackout(at=now) is True
+        assert self.scheduler.in_blackout(at=now + 60) is True
+        assert self.scheduler.in_blackout(at=now - 0.001) is False
+        assert self.scheduler.in_blackout(at=now + 60.001) is False
 
-# 2022-07-18T20:52:29 update
-
-# 2022-07-31T18:42:26 update
-
-# 2022-09-09T13:10:08 update
-
-# 2023-01-04T15:16:57 update
-
-# 2023-01-17T14:49:04 update
-
-# 2023-02-15T13:51:30 update
-
-# 2023-03-08T09:15:53 update
-
-# 2023-03-23T16:32:20 update
-
-# 2023-03-28T09:32:01 update
-
-# 2023-05-05T17:28:22 update
-
-# 2023-06-01T08:13:52 update
-
-# 2023-06-20T09:58:10 update
-
-# 2023-07-04T16:14:34 update
-
-# 2023-07-17T20:49:40 update
-
-# 2023-12-26T11:49:18 update
-
-# 2024-05-27T11:00:06 update
-
-# 2024-07-04T08:53:03 update
-
-# 2024-07-18T16:19:02 update
-
-# 2024-08-07T09:35:35 update
-
-# 2024-08-22T14:32:14 update
-
-# 2025-05-20T14:19:23 update
-
-# 2025-07-17T17:54:48 update
-
-# 2025-07-28T13:06:30 update
-
-# 2025-12-22T19:05:25 update
-
-# 2026-01-08T18:43:02 update
-
-# 2026-01-12T16:53:28 update
-
-# 2026-04-16T16:58:23 update
+    def test_blackout_and_tenant_concurrency_compose(self):
+        """Blackout + tenant limits compose correctly: blackout wins first."""
+        now = time.time()
+        sched = TaskScheduler(max_per_tenant=1)
+        sched.add_blackout(start=now - 10, end=now + 3600)
+        sched.enqueue({"type": "work", "tenant_id": "t1"})
+        result = asyncio.run(sched.dequeue())
+        assert result is None, "Blackout must take priority over tenant capacity"
